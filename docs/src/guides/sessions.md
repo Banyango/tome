@@ -49,6 +49,12 @@ Sessions open as terminals in Bulb, in the Bulb project of the run (or of the pa
   ```
 
   If tome can't reach or start the daemon, or it speaks a different protocol, the step fails with an error naming Bulb.
+- **App.** Sessions open in the Bulb app you ran `tome run` from, and workers in their run's app. Runs without one (started by a trigger, or from outside Bulb) use `bulb.app` from the global config, else Bulb's default app. tome records the app each session opened in, so changing the default app later doesn't affect it.
+
+  ```yaml
+  bulb:
+    app: tome
+  ```
 - **Placement.** Tabs (and own workspaces, which Bulb hasn't got) open with relation `tab`; a split opens as a `child` of the caller's session (`from: caller`) or a `sibling` of an earlier session of the run, with its direction as the hint. Bulb's active arrangement decides the final geometry. `split.size` in cells and named or focused workspaces are skipped with a warning. Bulb sessions can't be moved with `tome session move`.
 - **Closing a tab.** Closing a worker's tab ends its session; tome treats that as the agent exiting, so the workflow's failure rules apply and the run can be resumed.
 - **Notifications.** Run notifications, including `backend_unavailable`, are Bulb notifications. `TOME_NOTIFY=off` turns them off.

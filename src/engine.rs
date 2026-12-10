@@ -55,6 +55,18 @@ const STATUS_POLL: Duration = Duration::from_secs(2);
 /// How often the monitor checks that running runs' orchestrators are alive.
 const MONITOR_POLL: Duration = Duration::from_millis(500);
 
+/// A backend's polled agent status, given the one on record. An agent that
+/// ended its turn to ask a question looks idle to Bulb and herdr, so an idle
+/// poll keeps a block the agent reported itself (`tome step blocked`); only
+/// a working poll clears it.
+fn polled_status(polled: String, recorded: Option<&str>) -> String {
+    if polled == "idle" && recorded == Some("blocked") {
+        "blocked".to_owned()
+    } else {
+        polled
+    }
+}
+
 fn status_subject(engine: &Engine, session: &store::Session) -> String {
     if session.role == "orchestrator" || session.role == "agent" {
         return "agent".into();
@@ -473,8 +485,12 @@ impl Engine {
                     backend.filter(|k| matches!(k, session::Kind::Herdr | session::Kind::Bulb))
                 {
                     if std::env::var("TOME_NOTIFY").as_deref() != Ok("off") {
-                        session::notify(
+                        session::notify_in(
                             kind,
+                            orchestrator::run_project(&run)
+                                .as_deref()
+                                .and_then(std::path::Path::to_str),
+                            orchestrator::bulb_app(&run, &[]).as_deref(),
                             &format!("tome: {} #{} failed", run.workflow_name, run.id),
                             &e.message,
                         );
@@ -922,9 +938,15 @@ impl Engine {
         );
         let status = if polled {
             // The backend isn't answering (or has no status): keep what we know.
+            // No status from the backend (it isn't answering, or the
+            // harness's hooks don't report to it): fall back to what the
+            // agent reported, so a `tome step blocked` still notifies.
             match session::agent_status(s) {
-                Some(status) => status,
-                None => return,
+                Some(status) => polled_status(status, s.agent_status.as_deref()),
+                None => match &s.agent_status {
+                    Some(status) => status.clone(),
+                    None => return,
+                },
             }
         } else {
             match &s.agent_status {
@@ -1313,11 +1335,7 @@ fn origin(kind: session::Kind, by_trigger: bool, cmux_caller: Option<&Value>) ->
                 .as_str()
                 .map(session::caller_anchor)
                 .or_else(|| c["herdr_pane"].as_str().map(session::herdr_caller_anchor))
-                .or_else(|| {
-                    let id = c["bulb_session"].as_str()?;
-                    let project = c["bulb_project"].as_str()?;
-                    Some(session::bulb_caller_anchor(project, id))
-                });
+                .or_else(|| session::bulb_caller_anchor(&c));
             if let Some(Ok((anchor, pane))) = found {
                 c["workspace"] = json!(anchor.handle);
                 c["pane"] = json!(pane);
@@ -1521,6 +1539,15 @@ pub fn worker_event(run_id: RunId, main: &str, h: &WorkerHistory) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_idle_poll_keeps_a_reported_block() {
+        use super::polled_status;
+        assert_eq!(polled_status("idle".into(), Some("blocked")), "blocked");
+        assert_eq!(polled_status("working".into(), Some("blocked")), "working");
+        assert_eq!(polled_status("idle".into(), Some("working")), "idle");
+        assert_eq!(polled_status("blocked".into(), None), "blocked");
+    }
+
     use super::*;
     use crate::store::tests::{new_run, store};
     use crate::store::StepEvent;

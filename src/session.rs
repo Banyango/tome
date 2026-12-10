@@ -139,7 +139,8 @@ pub enum Backend {
     Tmux(Tmux),
     Cmux(Cmux),
     Herdr(herdr::Herdr),
-    Bulb,
+    /// The Bulb app to open in; `None` is Bulb's default.
+    Bulb(Option<String>),
 }
 
 impl Backend {
@@ -148,7 +149,15 @@ impl Backend {
             Kind::Tmux => Backend::Tmux(Tmux::from_env()),
             Kind::Cmux => Backend::Cmux(Cmux),
             Kind::Herdr => Backend::Herdr(herdr::Herdr::from_env()),
-            Kind::Bulb => Backend::Bulb,
+            Kind::Bulb => Backend::Bulb(None),
+        }
+    }
+
+    /// Open Bulb sessions in `app`; other backends have no apps.
+    pub fn in_app(self, app: Option<String>) -> Backend {
+        match self {
+            Backend::Bulb(_) => Backend::Bulb(app),
+            other => other,
         }
     }
 
@@ -157,7 +166,7 @@ impl Backend {
             Backend::Tmux(_) => Kind::Tmux,
             Backend::Cmux(_) => Kind::Cmux,
             Backend::Herdr(_) => Kind::Herdr,
-            Backend::Bulb => Kind::Bulb,
+            Backend::Bulb(_) => Kind::Bulb,
         }
     }
 
@@ -212,10 +221,11 @@ impl Backend {
                     pane,
                 )
             }
-            (Backend::Bulb, _layout) => {
+            (Backend::Bulb(app), _layout) => {
                 let project = bulb::project_of(launch);
-                let pane = Bulb::new(&project).launch(launch, &mut warnings)?;
-                (None, Some(project.to_string_lossy().into_owned()), pane)
+                let (pane, app) =
+                    Bulb::new(&project, app.as_deref()).launch(launch, &mut warnings)?;
+                (app, Some(project.to_string_lossy().into_owned()), pane)
             }
         };
         let session = Session {
@@ -337,9 +347,11 @@ pub fn caller_env() -> Option<Value> {
     };
     // Bulb's terminals may inherit another backend's variables, so it goes first.
     if let Some(session) = var("BULB_SESSION") {
-        return Some(
-            serde_json::json!({"bulb_session": session, "bulb_project": var("BULB_PROJECT")}),
-        );
+        return Some(serde_json::json!({
+            "bulb_session": session,
+            "bulb_project": var("BULB_PROJECT"),
+            "bulb_app": var("BULB_APP"),
+        }));
     }
     if let Some(pane) = var("HERDR_PANE_ID") {
         return Some(
@@ -372,9 +384,40 @@ pub fn herdr_caller_anchor(pane: &str) -> Result<(split::Anchor, String), String
     Herdr::caller_anchor(pane)
 }
 
-/// Where the Bulb session `session` of `project` is, as a `from: caller` anchor.
-pub fn bulb_caller_anchor(project: &str, session: &str) -> Result<(split::Anchor, String), String> {
-    Bulb::caller_anchor(project, session)
+/// Where the Bulb session of the recorded `caller` is, as a `from: caller`
+/// anchor; `None` if it doesn't name one.
+pub fn bulb_caller_anchor(caller: &Value) -> Option<Result<(split::Anchor, String), String>> {
+    let id = caller["bulb_session"].as_str()?;
+    let project = caller["bulb_project"].as_str()?;
+    Some(Bulb::caller_anchor(project, caller_app(caller), id))
+}
+
+/// The Bulb app a recorded caller was in, if it said.
+fn caller_app(caller: &Value) -> Option<&str> {
+    caller["bulb_app"].as_str().filter(|a| !a.is_empty())
+}
+
+/// The Bulb app a run's next session opens in: its caller's, else the one its
+/// `recorded` sessions are in, else `bulb.app` in the global config. `None`
+/// leaves it to Bulb.
+pub fn bulb_app(caller: Option<&Value>, recorded: &[Session]) -> Option<String> {
+    caller
+        .and_then(caller_app)
+        .or_else(|| {
+            let mut bulb = recorded
+                .iter()
+                .rev()
+                .filter(|s| Kind::parse(&s.backend) == Some(Kind::Bulb));
+            bulb.find_map(|s| s.socket.as_deref())
+        })
+        .map(str::to_owned)
+        .or_else(bulb::configured_app)
+}
+
+/// The Bulb project and app a recorded session is in. Sessions from before
+/// apps were recorded are looked for in Bulb's default one.
+fn bulb_of(s: &Session) -> Option<Bulb> {
+    Some(Bulb::new(s.handle.as_deref()?, s.socket.as_deref()))
 }
 
 /// Which backend a recorded caller (`caller_env`) is in.
@@ -390,16 +433,12 @@ pub fn caller_kind(caller: &Value) -> Option<Kind> {
     }
 }
 
-pub fn notify(kind: Kind, title: &str, body: &str) {
-    notify_in(kind, None, title, body)
-}
-
-/// Notify on `kind`; for Bulb, in the project `handle` (a Bulb session's
-/// recorded handle), else the one tome runs in.
-pub fn notify_in(kind: Kind, handle: Option<&str>, title: &str, body: &str) {
+/// Notify on `kind`; for Bulb, in `project` and `app` (a Bulb session's
+/// recorded handle and socket), else where tome runs.
+pub fn notify_in(kind: Kind, project: Option<&str>, app: Option<&str>, title: &str, body: &str) {
     match kind {
-        Kind::Bulb => match handle {
-            Some(project) => Bulb::new(project).notify(title, body),
+        Kind::Bulb => match project {
+            Some(project) => Bulb::new(project, app).notify(title, body),
             None => Bulb::from_env().notify(title, body),
         },
         Kind::Cmux => {
@@ -412,7 +451,7 @@ pub fn notify_in(kind: Kind, handle: Option<&str>, title: &str, body: &str) {
 
 pub fn agent_status(s: &Session) -> Option<String> {
     if Kind::parse(&s.backend) == Some(Kind::Bulb) {
-        let bulb = Bulb::new(s.handle.as_deref()?);
+        let bulb = bulb_of(s)?;
         let pane = s.pane.as_deref()?;
         return match bulb.agent_status(pane) {
             Some(status) => Some(status),
@@ -458,7 +497,7 @@ pub fn is_alive(s: &Session) -> Option<bool> {
         Some(Kind::Herdr) => Herdr::from_socket(s.socket.as_deref())
             .ok()?
             .alive(s.pane.as_deref()?),
-        Some(Kind::Bulb) => Bulb::new(s.handle.as_deref()?).alive(s.pane.as_deref()?),
+        Some(Kind::Bulb) => bulb_of(s)?.alive(s.pane.as_deref()?),
         None => Some(false),
     }
 }
@@ -490,8 +529,8 @@ pub fn kill(s: &Session) -> bool {
             .pane
             .as_deref()
             .is_some_and(|p| Herdr::from_socket(s.socket.as_deref()).is_ok_and(|h| h.close(p))),
-        Some(Kind::Bulb) => match (&s.handle, &s.pane) {
-            (Some(project), Some(pane)) => Bulb::new(project).close(pane),
+        Some(Kind::Bulb) => match (bulb_of(s), &s.pane) {
+            (Some(bulb), Some(pane)) => bulb.close(pane),
             _ => false,
         },
         None => false,
@@ -518,8 +557,8 @@ pub fn send_line(s: &Session, text: &str) -> bool {
         Some(Kind::Herdr) => s.pane.as_deref().is_some_and(|p| {
             Herdr::from_socket(s.socket.as_deref()).is_ok_and(|h| h.send_line(p, text))
         }),
-        Some(Kind::Bulb) => match (&s.handle, &s.pane) {
-            (Some(project), Some(pane)) => Bulb::new(project).send_line(pane, text),
+        Some(Kind::Bulb) => match (bulb_of(s), &s.pane) {
+            (Some(bulb), Some(pane)) => bulb.send_line(pane, text),
             _ => false,
         },
         None => false,
@@ -540,11 +579,17 @@ pub fn attach_command(s: &Session) -> String {
             shell_quote(&s.socket.clone().unwrap_or_default()),
             shell_quote(id)
         ),
-        (Some(Kind::Bulb), Some(project), Some(session)) => format!(
-            "bulb --project {} read {}",
-            shell_quote(project),
-            shell_quote(session)
-        ),
+        (Some(Kind::Bulb), Some(project), Some(session)) => {
+            let app = match &s.socket {
+                Some(app) => format!(" --app {}", shell_quote(app)),
+                None => String::new(),
+            };
+            format!(
+                "bulb --project {}{app} session read {}",
+                shell_quote(project),
+                shell_quote(session)
+            )
+        }
         _ => {
             let tmux = match &s.socket {
                 Some(sock) => format!("tmux -L {sock}"),

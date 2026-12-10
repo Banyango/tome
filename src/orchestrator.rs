@@ -143,9 +143,7 @@ pub fn caller_anchor(
                 .unwrap_or("no Bulb caller was recorded")
                 .to_string()
         };
-        let id = caller["bulb_session"].as_str().ok_or_else(why)?;
-        let project = caller["bulb_project"].as_str().ok_or_else(why)?;
-        return session::bulb_caller_anchor(project, id);
+        return session::bulb_caller_anchor(caller).ok_or_else(why)?;
     }
     if backend == Kind::Herdr {
         let pane = caller["herdr_pane"].as_str().ok_or_else(|| {
@@ -214,6 +212,11 @@ pub fn run_flags(run: &Run) -> CliResult<Option<Settings>> {
         .map(Settings::from_json)
         .transpose()
         .map_err(CliError::from)
+}
+
+/// The Bulb app `run`'s next session opens in (see [`session::bulb_app`]).
+pub fn bulb_app(run: &Run, recorded: &[Session]) -> Option<String> {
+    session::bulb_app(run.placement.as_ref().map(|p| &p["caller"]), recorded)
 }
 
 /// A run's main session, ready to launch.
@@ -352,7 +355,7 @@ pub fn launch(
     plan: &Plan,
     recorded: &[Session],
 ) -> CliResult<(Session, Option<String>)> {
-    let backend = Backend::new(plan.backend);
+    let backend = Backend::new(plan.backend).in_app(bulb_app(run, recorded));
     let dir = paths::runs_dir().join(run.id.to_string());
     fs::create_dir_all(&dir)?;
     let prompt_file = prompt_file(run.id, plan.role);
@@ -488,8 +491,8 @@ pub fn notify(run: &Run, sessions: &[Session], cut: &[Worker]) {
     );
     let found = sessions
         .iter()
-        .find_map(|s| Some((Kind::parse(&s.backend)?, s.handle.as_deref())));
-    if let Some((backend, handle)) = found.filter(|(k, _)| *k != Kind::Tmux) {
+        .find_map(|s| Some((Kind::parse(&s.backend)?, s)));
+    if let Some((backend, s)) = found.filter(|(k, _)| *k != Kind::Tmux) {
         if std::env::var("TOME_NOTIFY").as_deref() == Ok("off") {
             return;
         }
@@ -499,7 +502,13 @@ pub fn notify(run: &Run, sessions: &[Session], cut: &[Worker]) {
             run.id,
             run.status.as_str()
         );
-        session::notify_in(backend, handle, &title, &message);
+        session::notify_in(
+            backend,
+            s.handle.as_deref(),
+            s.socket.as_deref(),
+            &title,
+            &message,
+        );
     }
 }
 
@@ -514,6 +523,7 @@ pub fn notify_blocked(run: &Run, who: &str, s: &crate::store::Session) {
         session::notify_in(
             kind,
             s.handle.as_deref(),
+            s.socket.as_deref(),
             &format!("tome: {} #{} blocked", run.workflow_name, run.id),
             &message,
         );

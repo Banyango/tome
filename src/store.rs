@@ -502,7 +502,9 @@ pub struct Session {
     pub name: String,
     pub role: String,
     pub backend: String,
-    /// `tmux -L <socket>`; `None` is the default server.
+    /// Which of the backend's servers it's on: `tmux -L <socket>` (`None` is
+    /// the default server), herdr's socket path, or the Bulb app (`None` is
+    /// Bulb's default, for sessions from before apps were recorded).
     pub socket: Option<String>,
     /// The backend's id for the workspace the session is in, when names
     /// aren't enough: a cmux workspace id, or the tome tmux session's id.

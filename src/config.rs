@@ -253,13 +253,15 @@ fn parse(scope: Scope, path: PathBuf, text: &str) -> CliResult<File> {
                     .and_then(Yaml::as_mapping)
                     .ok_or_else(|| bad("`bulb` must be a mapping".into()))?;
                 for (key, value) in map {
-                    if key.as_str() != Some("app_root") {
-                        return Err(
-                            bad("unknown bulb setting".into()).with_hint("known setting: app_root")
-                        );
-                    }
+                    let key = match key.as_str() {
+                        Some(key @ ("app" | "app_root")) => key,
+                        _ => {
+                            return Err(bad("unknown bulb setting".into())
+                                .with_hint("known settings: app, app_root"))
+                        }
+                    };
                     if !value.is_string() {
-                        return Err(bad("`bulb.app_root` must be a string".into()));
+                        return Err(bad(format!("`bulb.{key}` must be a string")));
                     }
                 }
             }

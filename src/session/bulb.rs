@@ -1,7 +1,8 @@
 //! Bulb's daemon adapter. Bulb serves JSON commands (`{id, cmd, args}` →
 //! `{id, ok, result|error}`) on a local WebSocket whose port and token it
 //! writes to `$BULB_HOME/daemon.json`. Each connection says which project it
-//! acts on with `hello` first. Bulb sessions are terminals; tome opens one
+//! and app it acts on with `hello` first; without an app, Bulb uses its default
+//! one, which can change at any time. Bulb sessions are terminals; tome opens one
 //! per agent with `open` and finds it again by its session id.
 
 use super::ws::Ws;
@@ -18,9 +19,12 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a daemon tome started gets to write its `daemon.json`.
 const START_WAIT: Duration = Duration::from_secs(10);
 
-/// A Bulb project: the daemon's sessions are grouped by it.
+/// A Bulb project in one of Bulb's apps: the daemon's sessions are grouped by
+/// both.
 pub struct Bulb {
     pub project: PathBuf,
+    /// `None` is Bulb's default app.
+    app: Option<String>,
 }
 
 /// Where a running daemon listens.
@@ -62,6 +66,28 @@ fn running() -> Option<Info> {
     })
 }
 
+/// A `bulb` setting in the global config.
+fn setting(key: &str) -> Option<String> {
+    let config = Config::load(None).ok()?;
+    let (value, _) = config.get("bulb")?;
+    let value = value.get(key)?.as_str()?;
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// `bulb.app`: the app for sessions that weren't asked for from one.
+pub fn configured_app() -> Option<String> {
+    setting("app")
+}
+
+/// `hello`'s arguments; `app` is left out when there's none to name.
+fn hello(project: &Path, app: Option<&str>) -> Value {
+    let mut args = json!({ "project": project });
+    if let Some(app) = app {
+        args["app"] = json!(app);
+    }
+    args
+}
+
 /// Bulb's install, which holds the daemon's entry point: from Bulb's own
 /// environment (`BULB_APP_ROOT`, or the docs path its terminals get), else
 /// `bulb.app_root` in the global config.
@@ -72,12 +98,10 @@ fn app_root() -> Option<PathBuf> {
             .map(PathBuf::from)
     };
     let configured = || {
-        let config = Config::load(None).ok()?;
-        let (value, _) = config.get("bulb")?;
-        let root = value.get("app_root")?.as_str()?;
+        let root = setting("app_root")?;
         Some(match root.strip_prefix("~/") {
             Some(rest) => crate::paths::user_home().join(rest),
-            None => PathBuf::from(root),
+            None => PathBuf::from(&root),
         })
     };
     env("BULB_APP_ROOT")
@@ -115,24 +139,32 @@ fn ensure_daemon() -> CliResult<Info> {
 }
 
 impl Bulb {
-    pub fn new(project: impl Into<PathBuf>) -> Self {
+    pub fn new(project: impl Into<PathBuf>, app: Option<&str>) -> Self {
         Self {
             project: project.into(),
+            app: app.map(str::to_owned),
         }
     }
 
-    /// The Bulb project this process runs in, else the current directory.
+    /// The Bulb project this process runs in, else the current directory. The
+    /// app is the configured one, not `$BULB_APP`: the daemon's only says where
+    /// it was first started.
     pub fn from_env() -> Self {
         let project = std::env::var_os("BULB_PROJECT")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(crate::paths::user_home);
-        Self::new(project)
+        Self::new(project, configured_app().as_deref())
     }
 
     /// Run `cmd` on the daemon, starting it if `start`.
     fn call_with(&self, start: bool, cmd: &str, args: Value) -> CliResult<Value> {
+        self.exchange(start, cmd, args).map(|(result, _)| result)
+    }
+
+    /// `call_with`, also returning the app `cmd` ran in.
+    fn exchange(&self, start: bool, cmd: &str, args: Value) -> CliResult<(Value, Option<String>)> {
         let info = match start {
             true => ensure_daemon()?,
             false => running().ok_or_else(|| unavailable("its daemon isn't running"))?,
@@ -143,8 +175,14 @@ impl Bulb {
             ws.send_text(&json!({"id": id, "cmd": cmd, "args": args}).to_string())
                 .map_err(unavailable)
         };
-        send(&mut ws, 1, "hello", &json!({"project": self.project}))?;
+        send(
+            &mut ws,
+            1,
+            "hello",
+            &hello(&self.project, self.app.as_deref()),
+        )?;
         send(&mut ws, 2, cmd, &args)?;
+        let mut app = self.app.clone();
         loop {
             let text = ws.recv_text().map_err(unavailable)?;
             let reply: Value = serde_json::from_str(&text).map_err(mismatch)?;
@@ -157,7 +195,12 @@ impl Bulb {
                         reply["error"].as_str().unwrap_or("refused")
                     )))
                 }
-                Some(2) if reply["ok"] == true => return Ok(reply["result"].clone()),
+                Some(1) => {
+                    if let Some(used) = reply["result"]["app"].as_str() {
+                        app = Some(used.to_owned());
+                    }
+                }
+                Some(2) if reply["ok"] == true => return Ok((reply["result"].clone(), app)),
                 Some(2) => {
                     let error = reply["error"].as_str().unwrap_or("request failed");
                     return Err(match error.starts_with("unknown command") {
@@ -168,10 +211,6 @@ impl Bulb {
                 _ => {}
             }
         }
-    }
-
-    fn call(&self, cmd: &str, args: Value) -> CliResult<Value> {
-        self.call_with(true, cmd, args)
     }
 
     /// The project's sessions; `None` if the daemon didn't answer, and
@@ -192,8 +231,13 @@ impl Bulb {
         Some(all.into_iter().find(|s| s["id"] == id))
     }
 
-    /// Open `l` as a Bulb terminal and return its session id.
-    pub fn launch(&self, l: &Launch, warnings: &mut Vec<String>) -> CliResult<String> {
+    /// Open `l` as a Bulb terminal and return its session id and the app it
+    /// opened in (which may have been Bulb's to pick).
+    pub fn launch(
+        &self,
+        l: &Launch,
+        warnings: &mut Vec<String>,
+    ) -> CliResult<(String, Option<String>)> {
         std::fs::write(l.script, super::script(l, super::Capture::Script))?;
         let mut args = json!({
             "title": l.title,
@@ -210,11 +254,11 @@ impl Bulb {
                 args[key] = json!(v);
             }
         }
-        let opened = self.call("open", args)?;
-        opened["session"]
+        let (opened, app) = self.exchange(true, "open", args)?;
+        let id = opened["session"]
             .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| mismatch("`open` didn't return a session id"))
+            .ok_or_else(|| mismatch("`open` didn't return a session id"))?;
+        Ok((id.to_owned(), app))
     }
 
     /// Whether the session is running; `None` if Bulb didn't answer.
@@ -260,9 +304,10 @@ impl Bulb {
     /// The `from: caller` anchor for the Bulb session `id` in `project`.
     pub fn caller_anchor(
         project: &str,
+        app: Option<&str>,
         id: &str,
     ) -> Result<(super::split::Anchor, String), String> {
-        let bulb = Bulb::new(project);
+        let bulb = Bulb::new(project, app);
         let session = bulb
             .session(id)
             .ok_or("Bulb isn't answering")?
@@ -446,10 +491,20 @@ mod tests {
     }
 
     #[test]
+    fn hello_names_the_app_only_when_one_is_known() {
+        let p = Path::new("/p");
+        assert_eq!(
+            hello(p, Some("tome")),
+            json!({"project": "/p", "app": "tome"})
+        );
+        assert_eq!(hello(p, None), json!({"project": "/p"}));
+    }
+
+    #[test]
     fn a_stopped_daemon_means_dead_sessions() {
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("BULB_HOME", dir.path());
-        assert_eq!(Bulb::new("/p").alive("s1"), Some(false));
+        assert_eq!(Bulb::new("/p", None).alive("s1"), Some(false));
         std::env::remove_var("BULB_HOME");
     }
 }
@@ -469,7 +524,11 @@ mod e2e {
         let project = tempfile::tempdir().unwrap();
         std::env::set_var("BULB_HOME", home.path());
         std::env::set_var("BULB_APP_ROOT", &root);
-        let argv = vec!["sh".to_string(), "-c".into(), "echo tome-was-here; sleep 30".into()];
+        let argv = vec![
+            "sh".to_string(),
+            "-c".into(),
+            "echo tome-was-here; sleep 30".into(),
+        ];
         let script = project.path().join("agent.sh");
         let log = project.path().join("agent.log");
         let split = Split::default();
@@ -487,12 +546,26 @@ mod e2e {
             project: Some(project.path()),
             workspace_label: None,
         };
-        let bulb = Bulb::new(project.path());
-        let id = bulb.launch(&l, &mut Vec::new()).unwrap();
+        // A fresh home has no apps, and `hello` needs one.
+        let made = Command::new("node")
+            .arg(Path::new(&root).join("src/cli.ts"))
+            .args(["app", "new", "tome"])
+            .env_remove("BULB_APP")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let bulb = Bulb::new(project.path(), Some("tome"));
+        let (id, app) = bulb.launch(&l, &mut Vec::new()).unwrap();
+        assert_eq!(app.as_deref(), Some("tome"));
         assert_eq!(bulb.alive(&id), Some(true));
         std::thread::sleep(Duration::from_secs(2));
-        let read = bulb.call_with(false, "session.read", json!({"session": id})).unwrap();
-        assert!(read["data"].as_str().unwrap().contains("tome-was-here"), "{read}");
+        let read = bulb
+            .call_with(false, "session.read", json!({"session": id}))
+            .unwrap();
+        assert!(
+            read["data"].as_str().unwrap().contains("tome-was-here"),
+            "{read}"
+        );
         assert!(bulb.send_line(&id, "true"));
         assert_eq!(bulb.agent_status(&id), None);
         assert!(bulb.close(&id));

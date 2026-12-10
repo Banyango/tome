@@ -642,20 +642,22 @@ impl Engine {
                 wt.to_string_lossy().into_owned(),
             ));
         }
-        let (s, warnings) = Backend::new(kind).launch(&Launch {
-            name: &session_name,
-            title: &format!("tome: {} #{} / {name}", run.workflow_name, run.id),
-            cwd,
-            argv: &wrap(&argv, &exit, keep_open),
-            env: &env,
-            script: &dir.join(format!("worker-{name}.sh")),
-            log: &log_file(run.id, name),
-            layout,
-            split: &split,
-            target: &target,
-            project: orchestrator::run_project(run).as_deref(),
-            workspace_label: Some(&orchestrator::workspace_label(run)),
-        })?;
+        let (s, warnings) = Backend::new(kind)
+            .in_app(orchestrator::bulb_app(run, &recorded))
+            .launch(&Launch {
+                name: &session_name,
+                title: &format!("tome: {} #{} / {name}", run.workflow_name, run.id),
+                cwd,
+                argv: &wrap(&argv, &exit, keep_open),
+                env: &env,
+                script: &dir.join(format!("worker-{name}.sh")),
+                log: &log_file(run.id, name),
+                layout,
+                split: &split,
+                target: &target,
+                project: orchestrator::run_project(run).as_deref(),
+                workspace_label: Some(&orchestrator::workspace_label(run)),
+            })?;
         placement.warnings = warnings;
         let session = store::Session {
             run_id: run.id,
